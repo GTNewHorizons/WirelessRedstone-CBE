@@ -218,6 +218,9 @@ public class RedstoneEtherServerAddons extends RedstoneEtherAddons {
     }
 
     public void onDimensionChange(EntityPlayer player) {
+
+        if (getPlayerInfo(player) == null) return;
+
         deactivateRemote(player.worldObj, player);
         remSniffer(player);
 
