@@ -1,6 +1,7 @@
 package codechicken.wirelessredstone.core;
 
 import java.util.ArrayList;
+import java.util.BitSet;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Random;
@@ -64,6 +65,9 @@ public abstract class RedstoneEther {
     public final boolean remote;
     protected RedstoneEtherFrequency[] freqarray;
     protected Int2ObjectOpenHashMap<DimensionalEtherHash> ethers = new Int2ObjectOpenHashMap<>();
+
+    // Transmitters keep powering receivers while their dimension is unloaded
+    private final Int2ObjectMap<BitSet> activeFrequencies = new Int2ObjectOpenHashMap<>();
 
     protected int publicfrequencyend;
     protected int sharedfrequencyend;
@@ -221,6 +225,14 @@ public abstract class RedstoneEther {
 
     public static double getSineWave(double renderTime, int speed) {
         return MathHelper.sin(renderTime * 0.017453 * speed);
+    }
+
+    void trackActiveFrequency(int dimension, int freq) {
+        activeFrequencies.computeIfAbsent(dimension, key -> new BitSet()).set(freq);
+    }
+
+    BitSet takeActiveFrequencies(int dimension) {
+        return activeFrequencies.remove(dimension);
     }
 
     protected void addEther(World world, int dimension) {

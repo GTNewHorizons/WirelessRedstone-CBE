@@ -40,6 +40,7 @@ public class RedstoneEtherServer extends RedstoneEther {
         publicfrequencyend = SaveManager.generalProp.getProperty("PublicFrequencies", 1000);
         sharedfrequencyend = SaveManager.generalProp.getProperty("SharedFrequencies", 5000);
         numprivatefreqs = SaveManager.generalProp.getProperty("PrivateFrequencies", 50);
+        SaveManager.generalProp.saveOnChange = true;
     }
 
     @Override
