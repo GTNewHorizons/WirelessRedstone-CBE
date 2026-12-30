@@ -9,13 +9,21 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.RandomAccessFile;
+import java.io.UncheckedIOException;
+import java.nio.ByteBuffer;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.BitSet;
 import java.util.Iterator;
 import java.util.Map.Entry;
 import java.util.TreeMap;
 
 import net.minecraft.world.World;
+
+import com.google.common.io.Closer;
 
 import codechicken.core.CommonUtils;
 import codechicken.lib.config.ConfigFile;
@@ -26,9 +34,13 @@ import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
 
 public class SaveManager {
 
-    private final RandomAccessFile freqMapFile;
-    private final RandomAccessFile smallSectorFile;
-    private final RandomAccessFile largeSectorFile;
+    private static final byte[] EMPTY_MAP = new byte[RedstoneEther.numfreqs * Short.BYTES];
+
+    private final File mapFile;
+    private Closer files;
+    private RandomAccessFile freqMapFile;
+    private RandomAccessFile smallSectorFile;
+    private RandomAccessFile largeSectorFile;
     private RandomAccessFile rwfile;
 
     protected static SimpleProperties freqProp;
@@ -46,8 +58,7 @@ public class SaveManager {
     private final int dimension;
 
     /** Per frequency, a flattened [dimension, activetransmitters, ...] snapshot taken at save time. */
-    private static final int[][] freqDimensionHashes = new int[RedstoneEther.numfreqs + 1][];
-    private static boolean hashChanged = false;
+    private static int[][] freqDimensionHashes;
 
     private static boolean loadinginfo;
 
@@ -59,6 +70,7 @@ public class SaveManager {
     private final int largesectoroffset = 32767;
 
     static {
+        Arrays.fill(EMPTY_MAP, (byte) -1);
         globalconfig = new ConfigFile(new File(CommonUtils.getMinecraftDir() + "/config", "WirelessRedstone.cfg"))
                 .setComment(
                         "Wireless Redstone Chicken Bones Edition Configuration File:Deleting any element will restore it to it's default value:Block ID's will be automatically generated the first time it's run");
@@ -69,7 +81,9 @@ public class SaveManager {
     }
 
     public static void reloadSave(World world) {
-        dimensionManagers.put(CommonUtils.getDimension(world), new SaveManager(world));
+        SaveManager manager = new SaveManager(world);
+        unloadSave(manager.dimension);
+        dimensionManagers.put(manager.dimension, manager);
     }
 
     public static void unloadSave(int dimension) {
@@ -78,68 +92,80 @@ public class SaveManager {
     }
 
     public static void resetWorld() {
-        try {
-            if (dimensionManagers.isEmpty()) // dim 0 global save stuff
-            {
-                Arrays.fill(freqDimensionHashes, null);
-                hashChanged = false;
+        if (!dimensionManagers.isEmpty()) return;
+        freqDimensionHashes = null;
 
-                File etherdir = getEtherDir(CommonUtils.getSaveLocation(0));
-                File file = new File(etherdir, "fprop.dat");
-                if (!file.exists()) file.createNewFile();
-                freqProp = new SimpleProperties(file, true);
+        File dir = new File(CommonUtils.getSaveLocation(0), "RedstoneEther");
+        freqProp = properties(new File(dir, "fprop.dat"), true);
+        generalProp = properties(new File(dir, "gprop.dat"), false);
+        if (!Files.notExists(generalProp.propertyFile.toPath())) generalProp.load();
+        activeMapFile = new File(dir, "dimMap.dat");
+    }
 
-                file = new File(etherdir, "gprop.dat");
-                if (!file.exists()) file.createNewFile();
-                generalProp = new SimpleProperties(file, true);
-                generalProp.load();
+    private static SimpleProperties properties(File file, boolean saveOnChange) {
+        return new SimpleProperties(file, saveOnChange) {
 
-                file = new File(etherdir, "dimMap.dat");
-                if (!file.exists()) file.createNewFile();
-                activeMapFile = file;
+            @Override
+            public void save() {
+                ensureDirectory(propertyFile.getParentFile());
+                super.save();
             }
-        } catch (Exception e) {
-            throw new RuntimeException(e);
+        };
+    }
+
+    private static void ensureDirectory(File dir) {
+        if (dir.isDirectory()) return;
+        try {
+            Files.createDirectories(dir.toPath());
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
         }
     }
 
     private SaveManager(World world) {
+        dimension = CommonUtils.getDimension(world);
+        File dir = new File(CommonUtils.getSaveLocation(world), "RedstoneEther");
+        mapFile = new File(dir, "fmap.dat");
+    }
+
+    private void openFiles() throws IOException {
+        File dir = mapFile.getParentFile();
+        Closer opened = Closer.create();
         try {
-            dimension = CommonUtils.getDimension(world);
-
-            File etherdir = getEtherDir(CommonUtils.getSaveLocation(world));
-            File file = new File(etherdir, "fmap.dat");
-            boolean newlycreated = false;
-            if (!file.exists()) {
-                file.createNewFile();
-                newlycreated = true;
-            }
-            freqMapFile = new RandomAccessFile(file, "rw");
-            if (newlycreated) for (int i = 0; i < 5000; i++) freqMapFile.writeShort(-1);
-
-            file = new File(etherdir, "node1.dat");
-            if (!file.exists()) file.createNewFile();
-            smallSectorFile = new RandomAccessFile(file, "rw");
-
-            file = new File(etherdir, "node2.dat");
-            if (!file.exists()) file.createNewFile();
-            largeSectorFile = new RandomAccessFile(file, "rw");
-        } catch (Exception e) {
-            throw new RuntimeException(e);
+            freqMapFile = opened.register(new RandomAccessFile(mapFile, "rw"));
+            smallSectorFile = opened.register(new RandomAccessFile(new File(dir, "node1.dat"), "rw"));
+            largeSectorFile = opened.register(new RandomAccessFile(new File(dir, "node2.dat"), "rw"));
+            initSectors();
+            files = opened;
+        } finally {
+            if (files == null) opened.close();
         }
     }
 
-    private static File getEtherDir(File worldsave) {
-        File dir = new File(worldsave, "RedstoneEther");
-        if (!dir.exists()) dir.mkdirs();
-        return dir;
+    private void initEmptyStorage() throws IOException {
+        File dir = mapFile.getParentFile();
+        ensureDirectory(dir);
+        if (Files.notExists(mapFile.toPath())) {
+            // Publish only a complete map, even if the first save is interrupted
+            Path temp = Files.createTempFile(dir.toPath(), "fmap", ".tmp");
+            try {
+                Files.write(temp, EMPTY_MAP);
+                Files.move(temp, mapFile.toPath(), StandardCopyOption.ATOMIC_MOVE);
+            } finally {
+                Files.deleteIfExists(temp);
+            }
+        }
+        openFiles();
+        freqMapOffsets = new int[RedstoneEther.numfreqs];
+        Arrays.fill(freqMapOffsets, -1);
+        removeTrailingSectors();
     }
 
     private void setFreqSector(int freq, int sector) {
         try {
-            freqMapOffsets[(freq - 1)] = sector;
             freqMapFile.seek((freq - 1) * 2);
             freqMapFile.writeShort(sector);
+            freqMapOffsets[freq - 1] = sector;
         } catch (Exception e) {
             throw new RuntimeException(e);
         }
@@ -271,17 +297,17 @@ public class SaveManager {
         }
     }
 
-    private void writeNodes(int freq, int numnodes, ArrayList<BlockCoord> nodes) {
+    private void writeNodes(int freq, ArrayList<BlockCoord> nodes) {
         try {
+            int numnodes = nodes.size();
             int nextsector = freqMapOffsets[freq - 1];
             if (nextsector == -1) {
                 nextsector = getUnusedSector(numnodes);
-                setSectorUsed(nextsector, true);
                 setFreqSector(freq, nextsector);
             } else {
                 markSectorStackUnused(nextsector);
-                setSectorUsed(nextsector, true);
             }
+            setSectorUsed(nextsector, true);
             int thissector;
 
             int writtennodes;
@@ -333,55 +359,44 @@ public class SaveManager {
     public void saveFreq(int freq, int activetransmitters, TreeMap<BlockCoord, Boolean> transmittermap,
             Int2IntMap dimensionHash) {
         try {
-            // copy the counts out; the map keeps mutating between here and saveDimensionHash
-            int[] flattened = new int[dimensionHash.size() * 2];
-            int i = 0;
-            for (Int2IntMap.Entry entry : dimensionHash.int2IntEntrySet()) {
-                flattened[i++] = entry.getIntKey();
-                flattened[i++] = entry.getIntValue();
-            }
-            freqDimensionHashes[freq] = flattened;
-            hashChanged = true;
-
-            int numnodes = 0;
             ArrayList<BlockCoord> nodes = new ArrayList<>(activetransmitters);
-
-            for (Iterator<BlockCoord> iterator = transmittermap.keySet().iterator(); iterator.hasNext()
-                    && numnodes < activetransmitters;) {
-                BlockCoord node = iterator.next();
-                if (transmittermap.get(node)) {
-                    nodes.add(node);
-                    numnodes++;
-                }
+            for (Entry<BlockCoord, Boolean> entry : transmittermap.entrySet()) {
+                if (nodes.size() == activetransmitters) break;
+                if (entry.getValue()) nodes.add(entry.getKey());
             }
 
-            if (numnodes == 0) {
-                setFreqSector(freq, -1);
-                return;
+            if (nodes.isEmpty()) {
+                if (freqMapOffsets != null) setFreqSector(freq, -1);
+            } else {
+                if (freqMapOffsets == null) initEmptyStorage();
+                writeNodes(freq, nodes);
             }
-
-            writeNodes(freq, numnodes, nodes);
-        } catch (Exception e) {
-            throw new RuntimeException(e);
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
         }
+
+        // Another dimension can flush these counts, so snapshot them only after the local save succeeds
+        int[] flattened = new int[dimensionHash.size() * 2];
+        int i = 0;
+        for (Int2IntMap.Entry entry : dimensionHash.int2IntEntrySet()) {
+            flattened[i++] = entry.getIntKey();
+            flattened[i++] = entry.getIntValue();
+        }
+        if (freqDimensionHashes == null) freqDimensionHashes = new int[RedstoneEther.numfreqs + 1][];
+        freqDimensionHashes[freq] = flattened;
     }
 
-    private void loadFreqMap() {
-        try {
-            freqMapOffsets = new int[RedstoneEther.numfreqs];
-            freqMapFile.seek(0);
+    private byte[] loadFreqMap() throws IOException {
+        if (Files.notExists(mapFile.toPath())) return null;
 
-            for (int freq = 1; freq <= RedstoneEther.numfreqs; freq++) // read freq offsets
-            {
-                freqMapOffsets[freq - 1] = freqMapFile.readShort() & 0xFFFF;
-                if (freqMapOffsets[freq - 1] == 0xFFFF) // empty handling
-                {
-                    freqMapOffsets[freq - 1] = -1;
-                }
-            }
-        } catch (Exception e) {
-            throw new RuntimeException(e);
+        byte[] offsets = new byte[EMPTY_MAP.length];
+        try (RandomAccessFile input = new RandomAccessFile(mapFile, "r")) {
+            input.readFully(offsets);
         }
+        if (Arrays.equals(offsets, EMPTY_MAP)) return null;
+
+        openFiles();
+        return offsets;
     }
 
     private void initSectors() {
@@ -407,15 +422,25 @@ public class SaveManager {
         }
     }
 
-    private void loadNodes() {
-        for (int freq = 1; freq <= RedstoneEther.numfreqs; freq++) {
-            RedstoneEther.server().setDimensionTransmitterCount(freq, dimension, 0);
-
-            int nextsector = freqMapOffsets[freq - 1];
-
-            if (nextsector == -1) {
-                continue;
+    private void loadNodes(byte[] offsets) {
+        // Reset counts restored from dimMap.dat or retained on unload before recounting saved nodes
+        BitSet frequencies = RedstoneEther.server().takeActiveFrequencies(dimension);
+        if (offsets != null) {
+            if (frequencies == null) frequencies = new BitSet();
+            ByteBuffer map = ByteBuffer.wrap(offsets);
+            freqMapOffsets = new int[RedstoneEther.numfreqs];
+            for (int i = 0; i < freqMapOffsets.length; i++) {
+                int sector = map.getChar();
+                freqMapOffsets[i] = sector == 0xffff ? -1 : sector;
+                if (sector != 0xffff) frequencies.set(i + 1);
             }
+        }
+        if (frequencies == null) return;
+        for (int freq = frequencies.nextSetBit(1); freq >= 0; freq = frequencies.nextSetBit(freq + 1)) {
+            RedstoneEther.server().setDimensionTransmitterCount(freq, dimension, 0);
+            if (freqMapOffsets == null) continue;
+            int nextsector = freqMapOffsets[freq - 1];
+            if (nextsector == -1) continue;
 
             while (true) {
                 seekSector(nextsector);
@@ -444,6 +469,7 @@ public class SaveManager {
     }
 
     public void removeTrailingSectors() {
+        if (files == null) return;
         try {
             final int cleanuptimeneeded = 300 * 1000; // 5 min
             if (lastcleanuptime != 0 && System.currentTimeMillis() - lastcleanuptime < cleanuptimeneeded) // 0 means
@@ -484,15 +510,19 @@ public class SaveManager {
     }
 
     public void loadEther() {
-        loadFreqMap();
-        initSectors();
-        loadNodes();
+        try {
+            loadNodes(loadFreqMap());
+        } catch (IOException e) {
+            throw new RuntimeException(e);
+        }
         lastcleanuptime = 0;
         removeTrailingSectors();
     }
 
     public static void loadFreqInfo() {
+        if (Files.notExists(freqProp.propertyFile.toPath())) return;
         freqProp.load();
+        int originalSize = freqProp.propertyMap.size();
         loadinginfo = true;
         for (Iterator<Entry<String, String>> iterator = freqProp.propertyMap.entrySet().iterator(); iterator
                 .hasNext();) {
@@ -528,7 +558,7 @@ public class SaveManager {
             }
         }
         loadinginfo = false;
-        freqProp.save();
+        if (freqProp.propertyMap.size() != originalSize) freqProp.save();
     }
 
     public static void loadDimensionHash() {
@@ -550,7 +580,8 @@ public class SaveManager {
     }
 
     public static void saveDimensionHash() {
-        if (!hashChanged) return;
+        if (freqDimensionHashes == null) return;
+        ensureDirectory(activeMapFile.getParentFile());
 
         try {
             DataOutputStream dout = new DataOutputStream(new BufferedOutputStream(new FileOutputStream(activeMapFile)));
@@ -590,12 +621,11 @@ public class SaveManager {
     }
 
     private void unload() {
+        if (files == null) return;
         try {
-            freqMapFile.close();
-            smallSectorFile.close();
-            largeSectorFile.close();
+            files.close();
         } catch (IOException e) {
-            throw new RuntimeException(e);
+            throw new UncheckedIOException(e);
         }
     }
 }

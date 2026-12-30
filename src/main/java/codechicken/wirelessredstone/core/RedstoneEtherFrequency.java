@@ -319,7 +319,7 @@ public class RedstoneEtherFrequency {
         // entries that exist, so dimensions that never had a transmitter on this frequency cost nothing.
         if (num != 0) {
             if (activeDimensions == null) activeDimensions = new Int2IntOpenHashMap(2);
-            activeDimensions.put(dim, num);
+            if (activeDimensions.put(dim, num) == 0) ether.trackActiveFrequency(dim, freq);
         } else if (activeDimensions != null && activeDimensions.containsKey(dim)) {
             activeDimensions.put(dim, 0);
         }
